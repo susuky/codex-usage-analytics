@@ -1,5 +1,12 @@
 # 交接紀錄
 
+## 2026-12-12 GPT-6.3 Astra 與 Ultrafast 價格
+
+- [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 的價格列沒有輸入門檻。內建價格補上 272,000 Tokens，讓離線估算與官方匯入都能計價。實際 Codex 紀錄可能標成 Ultrafast，官方未提供此模式，保留用量並維持未定價。
+- [官方價目表](https://developers.openai.com/api/docs/pricing.md) 改成單一 Ultrafast 表，GPT-6.2 Astra、Sol 只列促銷價。匯入及升級時還原正式倍率，依請求時間套用促銷。測試涵蓋新舊格式、促銷到期時間與使用者自訂單價。
+- 價格修訂版 5 升至 6 時，只重算含受影響回合的對話，避免漏加同一對話內其他模型的費用。保留本機與 SSH 的掃描進度。使用 54 萬筆回合的隔離副本單獨測試，從啟動到升級完成約 0.92 秒。多個 WebView2 同時啟動時曾耗時約 26 秒，桌面測試請分開執行。
+- 正在使用的 SQLite 資料庫可能有尚未寫回主檔的 WAL。以 `mode=ro` 開啟後用 SQLite 的 backup 建立測試副本，勿用 `immutable=1` 略過 WAL，否則可能讀到不一致的資料或誤報損毀。
+
 ## 2026-11-19 官方價格更新
 
 - v0.3.21 的爬蟲會略過價目表未標示長 context 門檻的新模型，仍可能回報更新成功。GPT-6.2 Astra 與 Sol 的 272K 門檻來自模型文件，價目表提供標準、Fast 與 Ultrafast 費率。爬蟲按 Markdown 表格標題選擇費率，依 30 分鐘快取寫入欄位計價。

@@ -130,15 +130,16 @@ try {
   await page.screenshot({path:join(root,'native-official-pricing.png')});
   await page.getByRole('button',{name:'取消',exact:true}).click();
   const savedCatalog=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('get_settings'));
-  const refreshedModels = ['gpt-6.2-astra', 'gpt-6.2-sol'].map(model => {
+  const refreshedModels = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol'].map(model => {
     const rate = official.officialRules.find(rule => rule.model === model);
     const saved = savedCatalog.pricingRules.find(rule => rule.model === model);
-    if (!rate || rate.sourceUrl !== 'https://developers.openai.com/api/docs/pricing' || JSON.stringify(saved) !== JSON.stringify(rate) || !rate.ultrafastMultiplier) {
+    const ultrafast = model === 'gpt-6.3-astra' ? undefined : 6;
+    if (!rate || rate.sourceUrl !== 'https://developers.openai.com/api/docs/pricing' || JSON.stringify(saved) !== JSON.stringify(rate) || rate.ultrafastMultiplier !== ultrafast) {
       throw new Error(`Live official pricing was not saved for ${model}`);
     }
     return rate;
   });
-  await page.getByLabel('搜尋模型價格').fill('gpt-6.2');
+  await page.getByLabel('搜尋模型價格').fill('gpt-6.');
   for (const rate of refreshedModels) {
     const row = page.getByRole('row').filter({ has: page.getByText(rate.model,{exact:true}) });
     await expect(row.locator('[data-label="輸入"]')).toHaveText(String(rate.inputUsdPerMillion));
@@ -147,7 +148,7 @@ try {
     await expect(row.getByText('自訂',{exact:true})).toHaveCount(0);
   }
   await page.getByRole('link',{name:'模型價格',exact:true}).click();
-  await page.screenshot({path:join(root,'native-gpt-6.2-pricing.png')});
+  await page.screenshot({path:join(root,'native-gpt-6-pricing.png')});
   console.log(JSON.stringify({checkedAt:official.updatedAt,refreshedModels}));
   await page.getByLabel('搜尋模型價格').fill('');
   await expect(page.locator('.pricing-table tbody tr')).toHaveCount(savedCatalog.pricingRules.length);
@@ -315,9 +316,9 @@ if($window -eq 0 -or -not [NativeResize]::SetWindowPos($window,[IntPtr]::Zero,80
   if(terra.model!=='gpt-6.1-terra' || terra.estimateMicrousd!==74000 || terra.unpricedTurnCount!==0) throw new Error('GPT-6.1 Terra usage was not recognized and priced');
   const fastLog = [
     {type:'session_meta',timestamp:stamp,payload:{id:'native-ultrafast',cwd:'C:/PRIVATE/test-project'}},
-    ...['gpt-6.2-astra','gpt-6.2-sol'].flatMap((model,i) => {
+    ...[['gpt-6.2-astra','ultrafast'],['gpt-6.2-sol','ultrafast'],['gpt-6.3-astra','fast']].flatMap(([model,service_tier],i) => {
       const timestamp = new Date(Date.parse(stamp) + i * 1000).toISOString();
-      return [{type:'event_msg',timestamp,payload:{type:'thread_settings_applied',thread_settings:{model,service_tier:'ultrafast'}}},
+      return [{type:'event_msg',timestamp,payload:{type:'thread_settings_applied',thread_settings:{model,service_tier}}},
         {type:'event_msg',timestamp,payload:{type:'token_count',info:{last_token_usage:{input_tokens:1000,cached_input_tokens:500,output_tokens:100,total_tokens:1100}}}}];
     })
   ];
@@ -326,7 +327,7 @@ if($window -eq 0 -or -not [NativeResize]::SetWindowPos($window,[IntPtr]::Zero,80
   const ultra=await page.evaluate(()=>window.__TAURI_INTERNALS__.invoke('get_session_detail',{sourceId:'local',sessionId:'native-ultrafast'}));
   const factor = Date.parse(stamp) < Date.parse('2027-03-01T08:00:00Z') ? 3 : 6;
   expect(ultra.turns.map(turn=>[turn.model,turn.serviceTier,turn.estimateMicrousd])).toEqual([
-    ['gpt-6.2-astra','ultrafast',8200*factor],['gpt-6.2-sol','ultrafast',2050*factor]
+    ['gpt-6.2-astra','ultrafast',8200*factor],['gpt-6.2-sol','ultrafast',2050*factor],['gpt-6.3-astra','priority',16_400]
   ]);
   await page.reload();
   await page.getByRole('link',{name:'活動',exact:true}).click();
@@ -335,6 +336,7 @@ if($window -eq 0 -or -not [NativeResize]::SetWindowPos($window,[IntPtr]::Zero,80
   await page.goto(new URL('/sessions/local/native-ultrafast', page.url()).href);
   const turnTable=page.getByRole('region',{name:'每回合用量明細'});
   await expect(turnTable.getByText('Ultrafast',{exact:true})).toHaveCount(2);
+  await expect(turnTable.getByText('gpt-6.3-astra',{exact:true})).toBeVisible();
   await turnTable.scrollIntoViewIfNeeded();
   await page.screenshot({path:join(root,'ultrafast-turns.png')});
   if(errors.length) throw new Error(errors.join('\n'));

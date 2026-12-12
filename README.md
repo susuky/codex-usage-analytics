@@ -21,6 +21,8 @@ Sessions 列表只計算所選日期與模型的用量，與總覽使用相同�
 
 子代理以紀錄開頭的對話識別碼分開統計；紀錄若提供繼承歷史的序號界線，界線之前的用量與活動不會重複計入。升級後會重新讀取本機與已啟用的 SSH 歷史，依可核對的請求修正舊版錯誤歸屬，並保留無法重新取得的其他歷史。中斷或無法完整讀取時保留修復進度，下次掃描繼續。
 
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 支援標準與 Fast 模式。單次輸入超過 272,000 Tokens 時，整次請求的輸入與快取按 2 倍、輸出按 1.5 倍估算。Fast 再乘以 2，快取寫入採 30 分鐘費率。
+
 GPT-6.2 Astra、Sol 的 Ultrafast 依每回合時間估算。至 2027 年 2 月 28 日為標準 API 單價的 3 倍，3 月 1 日起為 6 倍，以太平洋時間為準。[OpenAI API 價目表](https://developers.openai.com/api/docs/pricing)
 
 ## Windows 使用

@@ -35,6 +35,13 @@ pub fn is_fast_tier(service_tier: &str) -> bool {
     matches!(service_tier.trim().to_ascii_lowercase().as_str(), "priority" | "fast" | "ultrafast")
 }
 
+// March 1, 2027 at midnight Pacific (08:00 UTC).
+pub(crate) const ULTRAFAST_PROMOTION_END: i64 = 1_803_888_000;
+
+pub(crate) fn has_ultrafast_promotion(model: &str) -> bool {
+    matches!(model.trim().to_ascii_lowercase().as_str(), "gpt-6.2-astra" | "gpt-6.2-sol")
+}
+
 #[cfg(test)]
 pub fn estimate_with_rules(model: &str, tokens: &TokenBreakdown, rules: &[PricingRule]) -> Option<i64> {
     estimate_with_rules_for_tier(model, tokens, "default", "", rules)
@@ -77,10 +84,9 @@ pub fn estimate_with_rules_for_tier(model: &str, tokens: &TokenBreakdown, servic
         + (tokens.output_tokens.max(0) as f64 * rule.output_usd_per_million * output_multiplier);
     let multiplier = if tier == "ultrafast" {
         let list = rule.ultrafast_multiplier?;
-        if matches!(rule.model.trim().to_ascii_lowercase().as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
+        if has_ultrafast_promotion(&rule.model) {
             let at = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
-            // March 1, 2027 at midnight Pacific (08:00 UTC).
-            if at.timestamp() < 1_803_888_000 { 3.0 } else { list }
+            if at.timestamp() < ULTRAFAST_PROMOTION_END { 3.0 } else { list }
         } else { list }
     } else if priority { rule.priority_multiplier } else { 1.0 };
     Some((micro * multiplier).round() as i64)

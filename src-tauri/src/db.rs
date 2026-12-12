@@ -176,18 +176,28 @@ pub fn open(path: &Path) -> Result<Connection, String> {
         [PRICING_REVISION_KEY],
         |row| row.get(0),
     ).optional().map_err(|error| error.to_string())?;
-    if pricing_revision.as_deref() != Some("5") {
+    if pricing_revision.as_deref() != Some("6") {
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let mut settings = load_settings(&tx)?;
         let mut status = crate::pricing_update::load_status(&tx)?;
         let had_catalog = status.updated_at.is_some();
         for rule in default_pricing_rules().into_iter().filter(|r| !crate::pricing::is_non_billable_model(&r.model)) {
             let matches = |item: &PricingRule| item.model.trim().eq_ignore_ascii_case(&rule.model);
-            let official = status.official_rules.iter_mut().find(|item| matches(item));
+            let mut official = status.official_rules.iter_mut().find(|item| matches(item));
             let had_official = had_catalog && official.is_some();
-            let introduced = match pricing_revision.as_deref() {
+            // Older refreshes stored the temporary 3x rate as the list rate.
+            if let Some(previous) = official.as_deref_mut().filter(|r| {
+                r.ultrafast_multiplier == Some(3.0) && crate::pricing::has_ultrafast_promotion(&r.model)
+            }) {
+                if let Some(current) = settings.pricing_rules.iter_mut().find(|r| matches(r) && r.ultrafast_multiplier == previous.ultrafast_multiplier) {
+                    current.ultrafast_multiplier = rule.ultrafast_multiplier;
+                }
+                previous.ultrafast_multiplier = rule.ultrafast_multiplier;
+            }
+            let introduced = rule.model == "gpt-6.3-astra" || match pricing_revision.as_deref() {
                 Some("3") => rule.model == "gpt-6.1-terra" || rule.ultrafast_multiplier.is_some(),
                 Some("4") => rule.ultrafast_multiplier.is_some(),
+                Some("5") => false,
                 _ => true,
             };
             if !introduced { continue; }
@@ -204,11 +214,20 @@ pub fn open(path: &Path) -> Result<Connection, String> {
         }
         save_settings(&tx, &settings)?;
         if had_catalog || status.checked_at.is_some() { crate::pricing_update::save_status(&tx, &status)?; }
-        reprice_in_transaction(&tx, &settings.pricing_rules)?;
-        // Earlier parsers saved Ultrafast as Standard. Re-read sources once on upgrade.
-        tx.execute("DELETE FROM file_checkpoints", []).map_err(|e| e.to_string())?;
-        tx.execute("UPDATE sources SET last_scanned_at=NULL WHERE kind IN ('local','ssh')", []).map_err(|e| e.to_string())?;
-        tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'5')", [PRICING_REVISION_KEY]).map_err(|e| e.to_string())?;
+        if pricing_revision.as_deref() == Some("5") {
+            // Include all turns in affected sessions so mixed-model totals stay correct.
+            reprice_sessions(&tx, &settings.pricing_rules, &format!("WHERE (source_id,session_id) IN (
+                SELECT source_id,session_id FROM turns
+                WHERE (estimate_microusd IS NULL AND trim(model) LIKE 'gpt-6.3-astra%')
+                   OR (service_tier='ultrafast' AND unixepoch(timestamp)>={} AND trim(model) LIKE 'gpt-6.2-%')
+            )", crate::pricing::ULTRAFAST_PROMOTION_END))?;
+        } else {
+            reprice_in_transaction(&tx, &settings.pricing_rules)?;
+            // Earlier parsers saved Ultrafast as Standard. Re-read sources once on upgrade.
+            tx.execute("DELETE FROM file_checkpoints", []).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE sources SET last_scanned_at=NULL WHERE kind IN ('local','ssh')", []).map_err(|e| e.to_string())?;
+        }
+        tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,'6')", [PRICING_REVISION_KEY]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     let token_breakdown_revision: Option<String> = connection.query_row(
@@ -691,6 +710,53 @@ mod tests {
     }
 
     #[test]
+    fn astra_upgrade_reprices_mixed_sessions_without_resetting_scans() {
+        let path = std::env::temp_dir().join(format!("astra-upgrade-{}-{}.sqlite3", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let mut connection = open(&path).unwrap();
+        let mut status = crate::pricing_update::PricingStatus::default();
+        status.updated_at = Some("2026-12-11T00:00:00Z".into());
+        status.official_rules.retain(|rule| rule.model != "gpt-6.3-astra");
+        let sol = status.official_rules.iter().position(|r| r.model == "gpt-6.2-sol").unwrap();
+        status.official_rules[sol].ultrafast_multiplier = Some(3.0);
+        crate::pricing_update::save_status(&connection, &status).unwrap();
+        let mut settings = AppSettings { pricing_rules: status.official_rules.clone(), auto_update_pricing: false, ..Default::default() };
+        settings.pricing_rules[sol].input_usd_per_million = 7.0;
+        settings.pricing_rules.retain(|rule| rule.model != "gpt-5.4");
+        save_settings(&connection, &settings).unwrap();
+        let mut mixed = session(2, 2_000);
+        let turns = mixed.turns.as_mut().unwrap();
+        turns[0].tokens = TokenBreakdown { input_tokens: 1_000, total_tokens: 1_000, ..Default::default() };
+        turns[0].model = "gpt-6.2-sol".into();
+        turns.push(TurnUsage { ordinal: 2, model: "gpt-6.3-astra".into(), service_tier: "fast".into(), ..turns[0].clone() });
+        let mut later = session(1, 1_000);
+        later.session_id = "after-promo".into();
+        let turn = &mut later.turns.as_mut().unwrap()[0];
+        turn.model = "gpt-6.2-sol".into();
+        turn.service_tier = "ultrafast".into();
+        turn.timestamp = "2027-03-01T08:00:00Z".into();
+        save_sessions(&mut connection, &[mixed, later]).unwrap();
+        assert_eq!(get_session(&connection, "local", "stable-session").unwrap().estimate_microusd, Some(7_000));
+        connection.execute("INSERT INTO file_checkpoints VALUES('saved',10,'unchanged')", []).unwrap();
+        connection.execute("UPDATE settings SET value='5' WHERE key=?1", [PRICING_REVISION_KEY]).unwrap();
+        drop(connection);
+
+        let connection = open(&path).unwrap();
+        let upgraded = load_settings(&connection).unwrap();
+        assert!(!upgraded.auto_update_pricing);
+        assert!(!upgraded.pricing_rules.iter().any(|r| r.model == "gpt-5.4"));
+        let status = crate::pricing_update::load_status(&connection).unwrap();
+        assert!(status.official_rules.iter().any(|r| r.model == "gpt-6.3-astra"));
+        assert_eq!(status.official_rules.iter().find(|r| r.model == "gpt-6.2-sol").unwrap().ultrafast_multiplier, Some(6.0));
+        let saved = get_session(&connection, "local", "stable-session").unwrap();
+        assert_eq!(saved.estimate_microusd, Some(23_000));
+        assert_eq!(saved.unpriced_turn_count, 0);
+        assert_eq!(get_session(&connection, "local", "after-promo").unwrap().estimate_microusd, Some(42_000));
+        assert!(connection.prepare("SELECT 1 FROM file_checkpoints WHERE file_key='saved'").unwrap().exists([]).unwrap());
+        drop(connection);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn terra_upgrade_reprices_saved_usage_and_preserves_user_settings() {
         let path = std::env::temp_dir().join(format!(
             "codex-usage-terra-upgrade-test-{}-{}.sqlite3",
@@ -970,8 +1036,17 @@ pub fn reprice_all_sessions(connection: &mut Connection, rules: &[PricingRule]) 
 }
 
 pub(crate) fn reprice_in_transaction(tx: &Connection, rules: &[PricingRule]) -> Result<(), String> {
+    reprice_sessions(tx, rules, "")?;
+    tx.execute(
+        "UPDATE sessions SET estimate_microusd=0 WHERE total_tokens=0 AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.source_id=sessions.source_id AND turns.session_id=sessions.session_id)",
+        [],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn reprice_sessions(tx: &Connection, rules: &[PricingRule], filter: &str) -> Result<(), String> {
     let turns = {
-        let mut statement = tx.prepare("SELECT source_id,session_id,ordinal,model,service_tier,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,timestamp FROM turns").map_err(|error| error.to_string())?;
+        let mut statement = tx.prepare(&format!("SELECT source_id,session_id,ordinal,model,service_tier,input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,timestamp FROM turns {filter}")).map_err(|error| error.to_string())?;
         let rows = statement.query_map([], |row| Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?,
             TokenBreakdown { input_tokens: row.get(5)?, cached_input_tokens: row.get(6)?, cache_write_input_tokens: row.get(7)?, output_tokens: row.get(8)?, reasoning_output_tokens: row.get(9)?, total_tokens: row.get(10)? }, row.get::<_, String>(11)?
@@ -989,9 +1064,5 @@ pub(crate) fn reprice_in_transaction(tx: &Connection, rules: &[PricingRule]) -> 
         let estimate = (priced_count > 0).then_some(sum);
         tx.execute("UPDATE sessions SET estimate_microusd=?1 WHERE source_id=?2 AND session_id=?3", params![estimate, source_id, session_id]).map_err(|error| error.to_string())?;
     }
-    tx.execute(
-        "UPDATE sessions SET estimate_microusd=0 WHERE total_tokens=0 AND NOT EXISTS (SELECT 1 FROM turns WHERE turns.source_id=sessions.source_id AND turns.session_id=sessions.session_id)",
-        [],
-    ).map_err(|error| error.to_string())?;
     Ok(())
 }

@@ -249,7 +249,13 @@ pub fn parse_official(document: &str, reviewed_at: &str) -> Result<Vec<PricingRu
         if long && fast.get(&model).zip(multiplier).is_some_and(|(rate, ratio)| !matches_ratio(rate, 4..8, ratio)) {
             unavailable.push("longFast".into());
         }
-        let ultrafast_multiplier = ultrafast.get(&model).and_then(|rate| multiplier_for(rate, 0..8));
+        // The combined table shows the promotion. Store the list rate and let
+        // the estimator apply the discount using the request timestamp.
+        let ultrafast_multiplier = match ultrafast.get(&model).and_then(|rate| multiplier_for(rate, 0..8)) {
+            Some(3.0) if crate::pricing::has_ultrafast_promotion(&model) =>
+                find_rule(&defaults, &model).and_then(|rule| rule.ultrafast_multiplier),
+            rate => rate,
+        };
         result.push(PricingRule {
             model, input_usd_per_million: input, cached_usd_per_million: values[1].unwrap_or(0.0),
             cache_write_usd_per_million: values[2].unwrap_or(0.0), output_usd_per_million: output,
@@ -294,9 +300,26 @@ mod tests {
     }
 
     #[test]
+    fn astra_63_prices_the_whole_request_above_272k_with_fast_but_no_ultrafast() {
+        let model = "gpt-6.3-astra";
+        let defaults = default_pricing_rules();
+        let imported = parse_official(CURRENT_FEED, "2026-12-12").unwrap();
+        assert!(same_prices(find_rule(&defaults, model).unwrap(), find_rule(&imported, model).unwrap()));
+        let boundary = TokenBreakdown { input_tokens: 272_000, cached_input_tokens: 250_000, cache_write_input_tokens: 10_000,
+            output_tokens: 10_000, total_tokens: 282_000, ..Default::default() };
+        let long = TokenBreakdown { input_tokens: 272_001, total_tokens: 282_001, ..boundary };
+        assert_eq!(estimate_with_rules_for_tier(model, &boundary, "default", "", &imported), Some(696_000));
+        assert_eq!(estimate_with_rules_for_tier(model, &long, "default", "", &imported), Some(1_192_016));
+        assert_eq!(estimate_with_rules_for_tier(model, &long, "fast", "", &imported), Some(2_384_032));
+        assert_eq!(estimate_with_rules_for_tier(model, &long, "ultrafast", "2026-12-12T12:00:00Z", &imported), None);
+    }
+
+    #[test]
     fn ultrafast_prices_follow_the_request_time_at_the_pacific_cutover() {
         let imported = parse_official(CURRENT_FEED, "2026-11-18").unwrap();
-        for rules in [&imported, &default_pricing_rules()] {
+        let (rates, _) = CURRENT_FEED.split_once("### Ultrafast list pricing data").unwrap();
+        let combined = parse_official(&rates.replace("### Ultrafast promotion pricing data", ""), "2026-12-12").unwrap();
+        for rules in [&imported, &combined, &default_pricing_rules()] {
             let short = TokenBreakdown { input_tokens: 1_000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1_100, ..Default::default() };
             for (model, base) in [("gpt-6.2-astra", 8_200), ("gpt-6.2-sol", 2_050)] {
                 assert_eq!(estimate_with_rules_for_tier(model, &short, "ultrafast", "2027-03-01T07:59:59Z", rules), Some(base * 3));
@@ -368,7 +391,7 @@ mod tests {
         let codex = find_rule(&rules, "gpt-5.3-codex").unwrap();
         assert_eq!(codex.cached_usd_per_million, 0.175);
         assert_eq!(codex.output_usd_per_million, 14.0);
-        assert_eq!(rules.len(), 10);
+        assert_eq!(rules.len(), 11);
         let usage = TokenBreakdown { input_tokens: 300000, cached_input_tokens: 100000, cache_write_input_tokens: 100000, output_tokens: 10000, total_tokens: 310000, ..TokenBreakdown::default() };
         assert_eq!(estimate_with_rules_for_tier("gpt-6-astra", &usage, "fast", "", &rules), Some(10900000));
         let changed_flex = CURRENT_FEED.replace("#### Flex\n\n| Model | Input | Output | Cached input |", "#### Flex\n\n| Model | Batch input | Output | Cached input |");
@@ -460,6 +483,8 @@ mod tests {
         assert!(rules.len() >= 6);
         assert!(find_rule(&rules, "gpt-6-astra").is_some());
         assert!(find_rule(&rules, "gpt-6.1-terra").is_some());
+        let astra = find_rule(&rules, "gpt-6.3-astra").unwrap();
+        assert!(same_prices(astra, find_rule(&default_pricing_rules(), &astra.model).unwrap()));
         for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
             assert_eq!(find_rule(&rules, model).unwrap().ultrafast_multiplier, Some(6.0));
         }

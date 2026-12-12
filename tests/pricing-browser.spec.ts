@@ -50,20 +50,26 @@ test("all models are available immediately, global search and name sorting need 
   expect(errors).toEqual([]);
 });
 
-test("GPT-6.1 Terra shows the official rates and long context settings", async ({ page }) => {
-  await page.goto("/settings");
-  await page.getByLabel("搜尋模型價格").fill("gpt-6.1-terra");
-  const row = page.locator(".pricing-table tbody tr");
-  await expect(row).toHaveCount(1);
-  await expect(row).toContainText("輸入 > 272K");
-  await expect(row.locator("td[data-label='輸入']")).toHaveText("1");
-  await expect(row.locator("td[data-label='快取輸入']")).toHaveText("0.05");
-  await expect(row.locator("td[data-label='輸出']")).toHaveText("5");
-  await row.getByRole("button", { name: "編輯 gpt-6.1-terra 價格" }).click();
-  await expect(page.getByLabel("gpt-6.1-terra cache writes 價格")).toHaveValue("1.25");
-  await expect(page.getByLabel("gpt-6.1-terra Priority 倍率")).toHaveValue("2");
-  await expect(page.getByLabel("gpt-6.1-terra 長 context 門檻")).toHaveValue("272000");
-});
+for (const [model, input, cached, output, write] of [
+  ["gpt-6.1-terra", "1", "0.05", "5", "1.25"],
+  ["gpt-6.3-astra", "8", "0.4", "40", "10"]
+]) {
+  test(`${model} shows the official rates and long context settings`, async ({ page }) => {
+    await page.goto("/settings");
+    await page.getByLabel("搜尋模型價格").fill(model);
+    const row = page.locator(".pricing-table tbody tr");
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("輸入 > 272K");
+    await expect(row.locator("td[data-label='輸入']")).toHaveText(input);
+    await expect(row.locator("td[data-label='快取輸入']")).toHaveText(cached);
+    await expect(row.locator("td[data-label='輸出']")).toHaveText(output);
+    await row.getByRole("button", { name: `編輯 ${model} 價格` }).click();
+    await expect(page.getByLabel(`${model} cache writes 價格`)).toHaveValue(write);
+    await expect(page.getByLabel(`${model} Priority 倍率`)).toHaveValue("2");
+    await expect(page.getByLabel(`${model} 長 context 門檻`)).toHaveValue("272000");
+    await expect(page.getByRole("dialog")).not.toContainText("Ultrafast");
+  });
+}
 
 test("shows both GPT-6.2 prices and the Ultrafast promotion", async ({ page }, testInfo) => {
   await page.goto("/settings");

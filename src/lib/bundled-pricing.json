@@ -98,6 +98,20 @@
     "reviewedAt": "2026-10-27"
   },
   {
+    "model": "gpt-6.3-astra",
+    "inputUsdPerMillion": 8,
+    "cachedUsdPerMillion": 0.4,
+    "cacheWriteUsdPerMillion": 10,
+    "outputUsdPerMillion": 40,
+    "cacheWriteMultiplier": 1.25,
+    "longContextThreshold": 272000,
+    "longInputMultiplier": 2,
+    "longOutputMultiplier": 1.5,
+    "priorityMultiplier": 2,
+    "sourceUrl": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+    "reviewedAt": "2026-12-12"
+  },
+  {
     "model": "gpt-6.2-astra",
     "inputUsdPerMillion": 8,
     "cachedUsdPerMillion": 0.4,
