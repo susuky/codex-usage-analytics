@@ -6,6 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+mod windows;
+
 pub struct StreamOutput<T> {
     pub status: ExitStatus,
     pub stdout: T,
@@ -18,11 +21,13 @@ pub fn bounded_stream<T: Send, F>(command: &mut Command, input: Vec<u8>, timeout
 where F: FnOnce(ChildStdout) -> Result<T, String> + Send,
 {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn().map_err(|e| format!("無法啟動連線程序：{e}"))?;
+    #[cfg(windows)]
+    let (mut child, job) = windows::spawn(command).map_err(|e| format!("無法啟動連線程序：{e}"))?;
+    #[cfg(unix)]
+    let mut child = {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0).spawn().map_err(|e| format!("無法啟動連線程序：{e}"))?
+    };
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -63,6 +68,15 @@ where F: FnOnce(ChildStdout) -> Result<T, String> + Send,
             }
             thread::sleep(Duration::from_millis(25));
         };
+        // ProxyCommand can outlive ssh and hold all three pipes open, even
+        // after a successful exit. Release the tree before joining any I/O.
+        #[cfg(windows)]
+        drop(job);
+        #[cfg(unix)]
+        unsafe {
+            // process_group(0) made the child's PID its private group ID.
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
         if result.is_err() { let _ = child.kill(); }
         let _ = child.wait();
         let write_result = writer.join();
@@ -93,6 +107,44 @@ pub fn bounded_output(command: &mut Command, input: Vec<u8>, timeout: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proxy_command(parent_sleep: u32) -> Command {
+        let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        command.arg("-c").arg(r#"
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(12)"],
+                 stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+print("proxy started", flush=True)
+time.sleep(int(sys.argv[1]))
+"#).arg(parent_sleep.to_string());
+        command
+    }
+
+    #[test]
+    fn exited_parent_cannot_leave_proxy_holding_pipes() {
+        let start = Instant::now();
+        let output = bounded_output(&mut proxy_command(0), vec![], Duration::from_secs(5)).unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "proxy started");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn timeout_releases_inherited_pipes_even_with_blocked_stdin() {
+        let start = Instant::now();
+        let mut started = false;
+        let result = bounded_stream(&mut proxy_command(12), vec![0; 1024 * 1024], Duration::from_secs(2), |stdout| {
+            use std::io::{BufRead, BufReader};
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).map_err(|e| e.to_string())?;
+            started = line.trim() == "proxy started";
+            Ok(())
+        });
+        assert!(started);
+        assert!(result.err().unwrap().contains("逾時"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn hung_process_is_killed_and_wait_releases() {
         #[cfg(windows)] let mut command = { let mut c = Command::new("powershell.exe"); c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]); c };
