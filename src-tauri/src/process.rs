@@ -108,11 +108,16 @@ pub fn bounded_output(command: &mut Command, input: Vec<u8>, timeout: Duration) 
 mod tests {
     use super::*;
 
+    // Allow a cold Python launch on shared Windows runners, but fail well
+    // before a leaked proxy could close the inherited pipes on its own.
+    const PROXY_TIMEOUT: Duration = Duration::from_secs(8);
+    const CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
     fn proxy_command(parent_sleep: u32) -> Command {
         let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
-        command.arg("-c").arg(r#"
+        command.args(["-I", "-S", "-c"]).arg(r#"
 import subprocess, sys, time
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(12)"],
+subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"],
                  stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
 print("proxy started", flush=True)
 time.sleep(int(sys.argv[1]))
@@ -123,26 +128,26 @@ time.sleep(int(sys.argv[1]))
     #[test]
     fn exited_parent_cannot_leave_proxy_holding_pipes() {
         let start = Instant::now();
-        let output = bounded_output(&mut proxy_command(0), vec![], Duration::from_secs(5)).unwrap();
+        let output = bounded_output(&mut proxy_command(0), vec![], PROXY_TIMEOUT).unwrap();
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "proxy started");
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < CLEANUP_LIMIT);
     }
 
     #[test]
     fn timeout_releases_inherited_pipes_even_with_blocked_stdin() {
         let start = Instant::now();
         let mut started = false;
-        let result = bounded_stream(&mut proxy_command(12), vec![0; 1024 * 1024], Duration::from_secs(2), |stdout| {
+        let result = bounded_stream(&mut proxy_command(30), vec![0; 1024 * 1024], PROXY_TIMEOUT, |stdout| {
             use std::io::{BufRead, BufReader};
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line).map_err(|e| e.to_string())?;
             started = line.trim() == "proxy started";
             Ok(())
         });
-        assert!(started);
+        assert!(started, "proxy did not signal readiness before timeout: {:?}", result.as_ref().err());
         assert!(result.err().unwrap().contains("逾時"));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < CLEANUP_LIMIT);
     }
 
     #[test]
