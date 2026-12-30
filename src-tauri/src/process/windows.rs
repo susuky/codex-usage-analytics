@@ -100,3 +100,30 @@ fn resume(pid: u32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
+
+// Let a proxy observe EOF and close its transport before the job's hard stop.
+// Only wait while descendants remain, never on the calling application's job.
+pub(super) fn finish(job: OwnedHandle) {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectBasicAccountingInformation, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    loop {
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || info.ActiveProcesses == 0 || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

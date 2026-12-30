@@ -573,3 +573,17 @@ mod tests {
         assert!(validate_codex_home("bad\npath").is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an explicit SSH test target"]
+fn remote_scan_reconnect() {
+    let host = std::env::var("USAGE_SSH_TEST_HOST").unwrap();
+    for i in 1..=3 {
+        let mut cmd = base_command(&host).unwrap();
+        cmd.arg("sleep 3");
+        let t = bounded_output(&mut cmd, vec![], std::time::Duration::from_millis(900));
+        assert!(t.unwrap_err().contains("逾時"));
+        println!("round {i}: {}", test_connection(&host, "").unwrap());
+    }
+}

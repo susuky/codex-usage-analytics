@@ -71,12 +71,17 @@ where F: FnOnce(ChildStdout) -> Result<T, String> + Send,
         // ProxyCommand can outlive ssh and hold all three pipes open, even
         // after a successful exit. Release the tree before joining any I/O.
         #[cfg(windows)]
-        drop(job);
+        {
+            // On timeout stop only the SSH parent first, closing the proxy pipes.
+            if result.is_err() { let _ = child.kill(); }
+            windows::finish(job);
+        }
         #[cfg(unix)]
         unsafe {
             // process_group(0) made the child's PID its private group ID.
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
+        #[cfg(not(windows))]
         if result.is_err() { let _ = child.kill(); }
         let _ = child.wait();
         let write_result = writer.join();
@@ -112,6 +117,21 @@ mod tests {
     // before a leaked proxy could close the inherited pipes on its own.
     const PROXY_TIMEOUT: Duration = Duration::from_secs(8);
     const CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_can_finish_after_parent_exit() {
+        let mut command = Command::new("python");
+        command.args(["-I", "-S", "-c"]).arg(r#"
+import subprocess, sys
+subprocess.Popen([sys.executable, "-I", "-S", "-c",
+    "import sys;sys.stdin.read();print('closed',flush=True)"],
+    stdin=subprocess.PIPE, stdout=sys.stdout, stderr=sys.stderr)
+"#);
+        let output = bounded_output(&mut command, vec![], PROXY_TIMEOUT).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "closed");
+    }
 
     fn proxy_command(parent_sleep: u32) -> Command {
         let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
